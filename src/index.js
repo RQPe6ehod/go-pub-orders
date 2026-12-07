@@ -258,6 +258,7 @@ export class OrderBoard {
     this.rooms = [{ id: "default", name: "Зал", tableCount: 20 }]; // [{id, name, tableCount}]
     this.unavailable = {}; // key "kitchen|Name" or "bar|Name" -> {comment, disabledBy, disabledAt}
     this.wifi = { enabled: false, ssid: "", password: "" }; // guest wifi, shown as a button on the menu when enabled
+    this.barByWaiter = false; // waiters pour the drinks themselves: bar items skip the bartender and are "ready" on creation
     this.pins = { waiter: "1111", cook: "1111", bartender: "1111", manager: "1111" };
     this.inventory = { kitchen: {}, bar: {} }; // dest -> { "Name": {qty, threshold} }
     this.pushSubs = []; // [{id, role, staffId, subscription}]
@@ -284,6 +285,7 @@ export class OrderBoard {
       const storedTableCount = await this.state.storage.get("tableCount"); // legacy, pre-rooms
       const storedUnavailable = await this.state.storage.get("unavailable");
       const storedWifi = await this.state.storage.get("wifi");
+      const storedBarByWaiter = await this.state.storage.get("barByWaiter");
       const storedPins = await this.state.storage.get("pins");
       const storedInventory = await this.state.storage.get("inventory");
       const storedPushSubs = await this.state.storage.get("pushSubs");
@@ -310,6 +312,7 @@ export class OrderBoard {
       else if (storedTableCount) this.rooms = [{ id: "default", name: "Зал", tableCount: storedTableCount }];
       if (storedUnavailable) this.unavailable = storedUnavailable;
       if (storedWifi) this.wifi = storedWifi;
+      if (typeof storedBarByWaiter === "boolean") this.barByWaiter = storedBarByWaiter;
       if (storedPins) this.pins = storedPins;
       if (storedInventory) this.inventory = storedInventory;
       if (storedPushSubs) this.pushSubs = storedPushSubs;
@@ -511,6 +514,34 @@ export class OrderBoard {
     if (changed) { console.log(`[migrate] ${this.venue}: ${changed} menu fields updated`); this.broadcast(); }
   }
 
+  // When waiters work the bar themselves, the bar part of a new order has no
+  // separate bartender step: it is marked ready on creation (so the waiter
+  // sees it as ready to serve and nothing is sent to the bartender role).
+  applyBarMode(order) {
+    if (!this.barByWaiter || !order.barItems.length) return false;
+    const now = Date.now();
+    order.barStatus = "ready";
+    order.barAcceptedAt = now;
+    order.barReadyAt = now;
+    order.bartenderName = order.waiterName || "";
+    this.consumeStock("bar", order.barItems, "bartender");
+    if (this.isOrderFullyReady(order)) order.fullyReadyAt = now;
+    return true;
+  }
+
+  // One-time (GO pub only): turns "bar by waiter" on. The manager can switch
+  // it off again in Настройки → Конфигурация.
+  async migrateBarByWaiter() {
+    const MIGRATION = "bar-by-waiter-main-v1";
+    if (this.venue && this.venue !== "main") return;
+    const done = (await this.state.storage.get("migrations")) || [];
+    if (done.includes(MIGRATION)) return;
+    this.barByWaiter = true;
+    await this.persist();
+    await this.state.storage.put("migrations", [...done, MIGRATION]);
+    this.broadcast();
+  }
+
   // One-time (GO pub only): adds the «Акция: Guinness 0,5 (2+1)» menu item at
   // 7 980 and records the 27 promo sets sold 1–31 Oct 2026 as ONE clearly
   // flagged manual receipt (manual:true, closedBy "Внесено вручную") dated
@@ -592,6 +623,7 @@ export class OrderBoard {
     await this.state.storage.put("rooms", this.rooms);
     await this.state.storage.put("unavailable", this.unavailable);
     await this.state.storage.put("wifi", this.wifi);
+    await this.state.storage.put("barByWaiter", this.barByWaiter);
     await this.state.storage.put("pins", this.pins);
     await this.state.storage.put("inventory", this.inventory);
     await this.state.storage.put("pushSubs", this.pushSubs);
@@ -721,6 +753,7 @@ export class OrderBoard {
       returningGuestTables: this.returningGuestTables,
       repeatRequests: this.repeatRequests,
       wifi: this.wifi,
+      barByWaiter: this.barByWaiter,
       vapidPublicKey: this.env.VAPID_PUBLIC_KEY || null,
     };
   }
@@ -990,6 +1023,7 @@ export class OrderBoard {
     await this.migrateVenueMenu();
     await this.migrateVenueTranslations();
     await this.migratePromoGuinness();
+    await this.migrateBarByWaiter();
     const url = new URL(request.url);
     if (url.pathname.startsWith("/img/")) return this.serveImage(decodeURIComponent(url.pathname.slice(5)));
 
@@ -1258,6 +1292,13 @@ export class OrderBoard {
             password: String(msg.password || "").slice(0, 80),
           };
           this.log(conn, "set_wifi", { enabled: this.wifi.enabled });
+          await this.persist();
+          this.broadcast();
+        }
+
+        if (msg.type === "set_bar_by_waiter" && conn.role === "manager") {
+          this.barByWaiter = !!msg.enabled;
+          this.log(conn, "set_bar_by_waiter", { enabled: this.barByWaiter });
           await this.persist();
           this.broadcast();
         }
@@ -1592,6 +1633,7 @@ export class OrderBoard {
               cookName: null,
               bartenderName: null,
             };
+            this.applyBarMode(order);
             this.orders.push(order);
             this.log(conn, "confirm_repeat_request", { table: req.table });
             await this.persist();
@@ -1642,6 +1684,7 @@ export class OrderBoard {
             cookName: null,
             bartenderName: null,
           };
+          this.applyBarMode(order);
           this.orders.push(order);
           this.log(conn, "new_order", { table, kitchenCount: kitchenItems.length, barCount: barItems.length });
           await this.persist();
